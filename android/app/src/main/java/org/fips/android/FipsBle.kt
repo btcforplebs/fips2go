@@ -4,7 +4,11 @@ import android.Manifest
 import android.annotation.SuppressLint
 import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothDevice
+import android.bluetooth.BluetoothGatt
+import android.bluetooth.BluetoothGattCallback
+import android.bluetooth.BluetoothGattCharacteristic
 import android.bluetooth.BluetoothManager
+import android.bluetooth.BluetoothProfile
 import android.bluetooth.BluetoothServerSocket
 import android.bluetooth.BluetoothSocket
 import android.bluetooth.le.AdvertiseCallback
@@ -27,6 +31,7 @@ import org.json.JSONObject
 import java.io.IOException
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.concurrent.thread
 
 /**
@@ -59,6 +64,8 @@ import kotlin.concurrent.thread
 @SuppressLint("MissingPermission") // checked in [usable]; a revocation is caught per call
 class FipsBle(context: Context) : FipsNative.BleRadio {
 
+    private val appContext: Context = context.applicationContext
+
     private val adapter: BluetoothAdapter? =
         context.getSystemService(BluetoothManager::class.java)?.adapter
     private val main = Handler(Looper.getMainLooper())
@@ -86,6 +93,12 @@ class FipsBle(context: Context) : FipsNative.BleRadio {
     /** When each address was last passed on to fips ([REPORT_MS]). */
     private val reported = HashMap<String, Long>()
 
+    /** PSMs read over GATT from peers whose advert carried none (Apple). */
+    private val gattPsm = GattPsm { SystemClock.elapsedRealtime() }
+
+    /** GATT reads in flight, by address, so [shutdown] can close them. */
+    private val psmReads = ConcurrentHashMap<String, BluetoothGatt>()
+
     init {
         current = this
     }
@@ -110,14 +123,17 @@ class FipsBle(context: Context) : FipsNative.BleRadio {
     override fun bleConnect(connectId: Long, addr: ByteArray, psm: Int) {
         thread(name = "fips-ble-dial", isDaemon = true) {
             var socket: BluetoothSocket? = null
+            val mac = macString(addr)
             val ok = try {
-                val mac = macString(addr)
                 val device = synchronized(lock) { seen[mac] } ?: adapter!!.getRemoteDevice(mac)
                 socket = device.createInsecureL2capChannel(psm)
                 socket.connect()
                 !closed
             } catch (e: Exception) {
                 Log.d(TAG, "dial failed: $e")
+                // A PSM read over GATT may be stale (the peer's listener
+                // restarted on a new one): read it again next time.
+                gattPsm.dialFailed(mac, psm)
                 false
             }
             // Always answered: fips holds a slot for this dial until then.
@@ -257,9 +273,22 @@ class FipsBle(context: Context) : FipsNative.BleRadio {
                 reported[mac] = now
             }
             val data = result.scanRecord?.getServiceData(PSM_DATA)
-            val psm = if (data != null && data.size >= 2) {
+            var psm = if (data != null && data.size >= 2) {
                 (data[0].toInt() and 0xff) or ((data[1].toInt() and 0xff) shl 8)
             } else 0
+            // No PSM in the advert: an iPhone or Mac (CoreBluetooth cannot
+            // advertise service data) serves it over GATT instead. Use a
+            // recent read, or start one and report the peer at its next
+            // sighting. A peer without the characteristic is an older node
+            // and is reported with 0, as before.
+            if (psm == 0) {
+                psm = gattPsm.keptPsm(mac)
+                if (psm == 0 && !gattPsm.legacy(mac)) {
+                    synchronized(lock) { reported.remove(mac) }
+                    readPsmOverGatt(result.device)
+                    return
+                }
+            }
             FipsNative.bleScan(addr, psm, result.rssi)
         }
 
@@ -273,6 +302,99 @@ class FipsBle(context: Context) : FipsNative.BleRadio {
         override fun onStartFailure(errorCode: Int) {
             Log.w(TAG, "advertising failed: $errorCode")
             synchronized(lock) { advertising = false }
+        }
+    }
+
+    // ---- the PSM over GATT ---------------------------------------------------
+
+    /**
+     * Read [device]'s listener PSM from the GATT PSM characteristic (see
+     * [GattPsm]) and keep it for the peer's next sighting. Bounded:
+     * [GattPsm.claim] limits who is asked and how often, and the GATT is
+     * closed on every exit, after [GattPsm.READ_TIMEOUT_MS] at the latest.
+     */
+    private fun readPsmOverGatt(device: BluetoothDevice) {
+        val mac = device.address
+        if (closed || !gattPsm.claim(mac)) return
+        val done = AtomicBoolean(false)
+        var gatt: BluetoothGatt? = null
+        lateinit var timeout: Runnable
+        // served: the peer has the characteristic, so a failure is transient.
+        fun finish(psm: Int, served: Boolean, why: String) {
+            if (!done.compareAndSet(false, true)) return
+            main.removeCallbacks(timeout)
+            synchronized(psmReads) { gatt }?.let { g ->
+                psmReads.remove(mac, g)
+                runCatching { g.disconnect(); g.close() }
+            }
+            if (psm > 0) {
+                gattPsm.succeeded(mac, psm)
+                Log.i(TAG, "GATT PSM: $mac serves PSM $psm")
+            } else {
+                gattPsm.failed(mac, served)
+                Log.i(TAG, "GATT PSM: no PSM from $mac ($why)")
+            }
+        }
+        timeout = Runnable { finish(0, true, "timed out") }
+        val cb = object : BluetoothGattCallback() {
+            override fun onConnectionStateChange(g: BluetoothGatt, status: Int, newState: Int) {
+                when {
+                    newState == BluetoothProfile.STATE_CONNECTED && status == BluetoothGatt.GATT_SUCCESS ->
+                        if (!g.discoverServices()) finish(0, true, "discoverServices refused")
+                    newState == BluetoothProfile.STATE_DISCONNECTED || status != BluetoothGatt.GATT_SUCCESS ->
+                        finish(0, true, "connection state $newState status $status")
+                }
+            }
+
+            override fun onServicesDiscovered(g: BluetoothGatt, status: Int) {
+                if (status != BluetoothGatt.GATT_SUCCESS) return finish(0, true, "discovery status $status")
+                val service = g.getService(SERVICE.uuid) ?: return finish(0, false, "no FIPS service")
+                val ch = service.getCharacteristic(GattPsm.CHARACTERISTIC_UUID)
+                    ?: return finish(0, false, "no PSM characteristic")
+                @Suppress("DEPRECATION")
+                if (!g.readCharacteristic(ch)) finish(0, true, "read refused")
+            }
+
+            // API 33+ delivers the value here; older releases only call the
+            // deprecated overload below. [finish] answers once either way.
+            override fun onCharacteristicRead(
+                g: BluetoothGatt,
+                ch: BluetoothGattCharacteristic,
+                value: ByteArray,
+                status: Int,
+            ) = onRead(ch, value, status)
+
+            @Deprecated("pre-API 33 delivery")
+            override fun onCharacteristicRead(g: BluetoothGatt, ch: BluetoothGattCharacteristic, status: Int) {
+                @Suppress("DEPRECATION")
+                onRead(ch, ch.value, status)
+            }
+
+            private fun onRead(ch: BluetoothGattCharacteristic, value: ByteArray?, status: Int) {
+                if (ch.uuid != GattPsm.CHARACTERISTIC_UUID) return
+                if (status != BluetoothGatt.GATT_SUCCESS) return finish(0, true, "read status $status")
+                val psm = GattPsm.parse(value)
+                if (psm > 0) finish(psm, true, "") else finish(0, false, "zero or short value")
+            }
+        }
+        main.postDelayed(timeout, GattPsm.READ_TIMEOUT_MS)
+        try {
+            // TRANSPORT_LE: AUTO can bring up classic BR/EDR to a dual-mode peer.
+            val g = device.connectGatt(appContext, false, cb, BluetoothDevice.TRANSPORT_LE)
+            if (g == null) {
+                finish(0, true, "connectGatt returned null")
+            } else {
+                synchronized(psmReads) { gatt = g }
+                psmReads[mac] = g
+                // A callback or [shutdown] may have finished before the GATT
+                // was stored; then nothing else will close it.
+                if (done.get() || closed) {
+                    psmReads.remove(mac, g)
+                    runCatching { g.disconnect(); g.close() }
+                }
+            }
+        } catch (e: Exception) {
+            finish(0, true, "connectGatt failed: ${e.message}")
         }
     }
 
@@ -361,6 +483,9 @@ class FipsBle(context: Context) : FipsNative.BleRadio {
             server = null
         }
         channels.values.toList().forEach { it.closeQuietly() }
+        psmReads.values.toList().forEach { g -> runCatching { g.disconnect(); g.close() } }
+        psmReads.clear()
+        gattPsm.clear()
     }
 
     private fun BluetoothSocket.closeQuietly() {
