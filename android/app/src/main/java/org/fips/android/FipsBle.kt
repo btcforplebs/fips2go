@@ -86,6 +86,9 @@ class FipsBle(context: Context) : FipsNative.BleRadio {
     /** When each address was last passed on to fips ([REPORT_MS]). */
     private val reported = HashMap<String, Long>()
 
+    /** One dial per address at a time, and a wait after failed ones. */
+    private val dials = DialGate { SystemClock.elapsedRealtime() }
+
     init {
         current = this
     }
@@ -108,18 +111,30 @@ class FipsBle(context: Context) : FipsNative.BleRadio {
     }
 
     override fun bleConnect(connectId: Long, addr: ByteArray, psm: Int) {
+        val mac = macString(addr)
+        if (closed || !dials.tryStart(mac)) {
+            // A dial of this peer is running or failed a moment ago: answer
+            // now, so fips frees the slot it holds for this dial.
+            FipsNative.bleConnectResult(connectId, false, addr, 0, 0)
+            return
+        }
         thread(name = "fips-ble-dial", isDaemon = true) {
             var socket: BluetoothSocket? = null
+            // A connect() that hangs holds an LE slot: close it in time.
+            val watchdog = Runnable { socket?.closeQuietly() }
             val ok = try {
-                val mac = macString(addr)
                 val device = synchronized(lock) { seen[mac] } ?: adapter!!.getRemoteDevice(mac)
                 socket = device.createInsecureL2capChannel(psm)
+                main.postDelayed(watchdog, DialGate.WATCHDOG_MS)
                 socket.connect()
                 !closed
             } catch (e: Exception) {
                 Log.d(TAG, "dial failed: $e")
                 false
+            } finally {
+                main.removeCallbacks(watchdog)
             }
+            dials.finished(mac, ok)
             // Always answered: fips holds a slot for this dial until then.
             val chId = FipsNative.bleConnectResult(
                 connectId, ok, addr,
@@ -361,6 +376,7 @@ class FipsBle(context: Context) : FipsNative.BleRadio {
             server = null
         }
         channels.values.toList().forEach { it.closeQuietly() }
+        dials.clear()
     }
 
     private fun BluetoothSocket.closeQuietly() {
